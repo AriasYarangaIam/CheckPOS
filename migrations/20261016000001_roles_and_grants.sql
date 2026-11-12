@@ -30,7 +30,14 @@ BEGIN
     FOREACH role_name IN ARRAY ARRAY['pos_app', 'pos_auth', 'pos_platform', 'pos_maintenance']::text[]
     LOOP
         IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = role_name) THEN
-            EXECUTE format('CREATE ROLE %I LOGIN PASSWORD %L', role_name, 'pos_local_dev');
+            BEGIN
+                EXECUTE format('CREATE ROLE %I LOGIN PASSWORD %L', role_name, 'pos_local_dev');
+            EXCEPTION WHEN duplicate_object OR unique_violation THEN
+                -- Los roles son globales al clúster: otra base puede crearlos a la vez.
+                IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = role_name) THEN
+                    RAISE;
+                END IF;
+            END;
         END IF;
     END LOOP;
 END

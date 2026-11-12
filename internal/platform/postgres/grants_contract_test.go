@@ -16,14 +16,17 @@ import (
 	"database/sql"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	_ "github.com/jackc/pgx/v5/stdlib" // driver "pgx" de database/sql, como en cmd/migrate
 
 	"github.com/AriasYarangaIam/CheckPOS/internal/platform/config"
 	"github.com/AriasYarangaIam/CheckPOS/internal/platform/postgres"
+	"github.com/AriasYarangaIam/CheckPOS/migrations"
 )
 
 // sqlStateInsufficientPrivilege es el SQLSTATE 42501 de PostgreSQL. Lo comparten dos cosas
@@ -31,6 +34,83 @@ import (
 // violación de un `WITH CHECK` de una política (docs/DATABASE.md §5.3, §5.5). Por eso cada
 // aserción dice en su mensaje cuál de las dos esperaba.
 const sqlStateInsufficientPrivilege = "42501"
+
+func TestRoleCreationConcurrent(t *testing.T) {
+	if testing.Short() {
+		t.Skip("requires local PostgreSQL")
+	}
+
+	source, err := migrations.FS.ReadFile("20261016000001_roles_and_grants.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := strings.ReplaceAll(string(source), "\r\n", "\n")
+	const beginMarker = "-- +goose StatementBegin"
+	const endMarker = "-- +goose StatementEnd"
+	begin := strings.Index(text, beginMarker)
+	if begin < 0 {
+		t.Fatal("role-creation statement not found")
+	}
+	begin += len(beginMarker)
+	end := strings.Index(text[begin:], endMarker)
+	if end < 0 {
+		t.Fatal("role-creation statement has no end marker")
+	}
+	statement := strings.TrimSpace(text[begin : begin+end])
+
+	role := "pos_role_test_" + randomSuffix(t)
+	const roles = "ARRAY['pos_app', 'pos_auth', 'pos_platform', 'pos_maintenance']::text[]"
+	if !strings.Contains(statement, roles) {
+		t.Fatal("role-creation statement changed unexpectedly")
+	}
+	statement = strings.Replace(statement, roles, "ARRAY['"+role+"']::text[]", 1)
+	const create = "EXECUTE format('CREATE ROLE"
+	if !strings.Contains(statement, create) {
+		t.Fatal("CREATE ROLE statement changed unexpectedly")
+	}
+	statement = strings.Replace(statement, create, "PERFORM pg_sleep(0.5);\n            "+create, 1)
+
+	maintenanceDSN, err := postgres.WithDatabase(config.DatabaseURL(), maintenanceDatabase)
+	if err != nil {
+		t.Fatal(err)
+	}
+	maintenance, err := sql.Open("pgx", maintenanceDSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = maintenance.Close() })
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if _, err := maintenance.ExecContext(ctx, "DROP ROLE IF EXISTS "+pgx.Identifier{role}.Sanitize()); err != nil {
+			t.Errorf("drop temporary role: %v", err)
+		}
+	})
+
+	project, err := sql.Open("pgx", config.DatabaseURL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = project.Close() }()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	start := make(chan struct{})
+	results := make(chan error, 2)
+	for _, db := range []*sql.DB{maintenance, project} {
+		go func(db *sql.DB) {
+			<-start
+			_, err := db.ExecContext(ctx, statement)
+			results <- err
+		}(db)
+	}
+	close(start)
+	for range 2 {
+		if err := <-results; err != nil {
+			t.Errorf("concurrent role creation: %v", err)
+		}
+	}
+}
 
 // setTenantSettingSQL fija el contexto de tenant de la transacción actual. `SET LOCAL` no
 // acepta marcadores de posición, así que la forma parametrizable es `set_config(..., true)`
