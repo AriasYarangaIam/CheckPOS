@@ -19,9 +19,11 @@
 
 -- Contraseña: el valor de desarrollo local que ya está en el repositorio
 -- (internal/platform/config/config.go:27 y docker-compose.yml). Una migración no es el lugar
--- de un secreto real: producción la rota fuera de banda, y esta línea se queda como el valor
--- de conveniencia para la base local. Los roles que ya existen no se tocan, así que una base
--- migrada después de la rotación no la pisa.
+-- de un secreto real, así que este valor SOLO sirve para la base local. En un entorno publicado
+-- `cmd/migrate up` rota los cuatro roles con `ROLES_PASSWORD` en la misma ejecución
+-- (internal/platform/postgres/role_password.go), y docker-compose.prod.yml no arranca sin esa
+-- variable: el despliegue nunca queda con esta contraseña. Los roles que ya existen no se tocan
+-- aquí, así que una base migrada después de la rotación no la pisa.
 -- +goose StatementBegin
 DO $$
 DECLARE
