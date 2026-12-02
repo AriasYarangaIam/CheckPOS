@@ -1,3 +1,4 @@
+import { apiBase } from '@/lib/apiBase'
 import { getPosDatabase, type IdempotencyQueueRow, type PosDatabase, type QueueOperation } from '@/db/posDatabase'
 import { markSaleQueueStatus } from '@/sales/saleQueue'
 import { nowMs, recordSampleInBackground } from '@/metrics/performance'
@@ -187,7 +188,7 @@ export async function drainQueue(deps: DrainDeps = {}): Promise<DrainSummary> {
     let rejected = 0
 
     for (const row of batch) {
-      const outcome = await deliver(row, { fetchImpl, token: deps.token, baseUrl: deps.baseUrl ?? '' })
+      const outcome = await deliver(row, { fetchImpl, token: deps.token, baseUrl: deps.baseUrl ?? apiBase() })
 
       switch (outcome.kind) {
         case 'acknowledged':

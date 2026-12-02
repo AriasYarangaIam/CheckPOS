@@ -1,0 +1,22 @@
+# Contexto de build pequeño: sin dependencias de Node, sin builds previos, sin estado local.
+# Un `.dockerignore` corto mantiene la imagen reproducible y evita que un `.env` del host entre
+# al contexto de compilación.
+
+.git
+.gitignore
+node_modules
+web/node_modules
+web/dist
+data
+odd
+docs
+.agent
+.atl
+.codegraph
+.engram
+.impeccable
+.playwright-mcp
+.env
+.env.*
+!.env.production.example
+*.log

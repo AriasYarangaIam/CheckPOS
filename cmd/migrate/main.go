@@ -90,7 +90,17 @@ func run(args []string) error {
 		if len(rest) != 0 {
 			return errors.New("up takes no arguments")
 		}
-		return goose.Up(db, migrationsDir)
+		if err := goose.Up(db, migrationsDir); err != nil {
+			return err
+		}
+
+		// La migración 20261016000001 crea los cuatro roles de runtime con el valor de
+		// conveniencia local, que está publicado en el repositorio. `up` es el único momento en
+		// que existe el DSN de dueño, así que la rotación vive aquí: si el entorno trae
+		// ROLES_PASSWORD, los cuatro roles quedan con esa contraseña antes de que el API
+		// arranque. Sin la variable no se toca nada, y el despliegue de producción la exige
+		// (docker-compose.prod.yml no interpola un valor vacío).
+		return rotateRuntimeRolePasswordsIfRequested(db)
 
 	case "down":
 		if len(rest) > 1 {
@@ -139,6 +149,30 @@ commands:
 `)
 }
 
+// rotateRuntimeRolePasswordsIfRequested applies ROLES_PASSWORD to the four runtime roles after
+// `up`. The variable is optional so local development keeps its convenience value; production
+// supplies it from its own .env and the compose file refuses an empty value. The password is
+// never printed: only the role names reach stdout.
+func rotateRuntimeRolePasswordsIfRequested(db *sql.DB) error {
+	password := strings.TrimSpace(os.Getenv("ROLES_PASSWORD"))
+	if password == "" {
+		fmt.Println("migrate: ROLES_PASSWORD is not set; the runtime role passwords were left untouched")
+		return nil
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	rotated, err := postgres.RotateRuntimeRolePasswords(ctx, db, postgres.RuntimeRoles, password)
+	if err != nil {
+		return err
+	}
+
+	fmt.Printf("migrate: rotated the password of %s\n", strings.Join(rotated, ", "))
+
+	return nil
+}
+
 // openDatabase connects with DATABASE_URL and verifies the connection immediately, so
 // a stopped container fails loudly instead of behind a later migration error.
 func openDatabase() (*sql.DB, error) {
@@ -163,8 +197,7 @@ func openDatabase() (*sql.DB, error) {
 // ping is the minimal connectivity check for the migration runner: it proves the
 // driver, the credentials and the database are all reachable, and reports how many
 // business tables the schema currently holds.
-func ping(db *sql.DB) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+func ping(db *sql.DB) error {	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
 	var server string

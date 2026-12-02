@@ -1,0 +1,128 @@
+# Pila de producción: PostgreSQL, job de migraciones, API y Caddy en el mismo host.
+#
+# Orden de arranque garantizado por `depends_on`: postgres sano → `migrate` termina bien → `api`
+# arranca → `caddy` sirve. Un API que arranca antes de migrar serviría con esquema a medias
+# (decisión D3).
+#
+# Los secretos NO tienen valor por defecto aquí: `:?` corta el arranque con un mensaje claro si
+# `.env` no los define. Es la diferencia entre un despliegue que falla ruidosamente y uno que
+# arranca con la contraseña que está publicada en el repositorio.
+#
+# Uso:
+#   cp .env.production.example .env && sh scripts/generate-secrets.sh --write .env
+#   docker compose -f docker-compose.prod.yml up -d --build
+
+name: pos-system-saas-prod
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:?set POSTGRES_USER in .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:?set POSTGRES_DB in .env}
+      # Las fechas de negocio son del mostrador, no de UTC: el contenedor comparte la zona del
+      # host del piloto.
+      TZ: ${TZ:-America/Lima}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    # Sin `ports:` a propósito: la base solo es alcanzable desde la red de compose.
+
+  # Job de una sola ejecución: aplica las migraciones y rota la contraseña de los cuatro roles de
+  # runtime con `ROLES_PASSWORD`. `restart: "no"` porque, si falla, el despliegue debe detenerse
+  # y no reintentar en bucle contra una base en un estado que nadie miró.
+  migrate:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    # `entrypoint` reemplaza el `./api` de la imagen: con solo `command`, el job ejecutaría
+    # `./api ./migrate up` y validaría la configuración del servidor en lugar de migrar.
+    entrypoint: ["./migrate"]
+    command: ["up"]
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL in .env}
+      ROLES_PASSWORD: ${ROLES_PASSWORD:?set ROLES_PASSWORD in .env}
+      # `cmd/migrate` carga y valida la configuración compartida del proceso, que exige JWT_SECRET y
+      # comprueba que cada pool de runtime conecte con su rol exacto. El job no firma tokens ni
+      # atiende peticiones, pero validar el entorno completo aquí es lo que impide que el API
+      # arranque después con una configuración incompleta: el fallo ocurre antes, en el job.
+      JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET in .env}
+      DATABASE_APP_URL: ${DATABASE_APP_URL:?set DATABASE_APP_URL in .env}
+      DATABASE_AUTH_URL: ${DATABASE_AUTH_URL:?set DATABASE_AUTH_URL in .env}
+      DATABASE_PLATFORM_URL: ${DATABASE_PLATFORM_URL:?set DATABASE_PLATFORM_URL in .env}
+      DATABASE_MAINTENANCE_URL: ${DATABASE_MAINTENANCE_URL:?set DATABASE_MAINTENANCE_URL in .env}
+      TZ: ${TZ:-America/Lima}
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      HTTP_ADDR: ":8080"
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL in .env}
+      DATABASE_APP_URL: ${DATABASE_APP_URL:?set DATABASE_APP_URL in .env}
+      DATABASE_AUTH_URL: ${DATABASE_AUTH_URL:?set DATABASE_AUTH_URL in .env}
+      DATABASE_PLATFORM_URL: ${DATABASE_PLATFORM_URL:?set DATABASE_PLATFORM_URL in .env}
+      DATABASE_MAINTENANCE_URL: ${DATABASE_MAINTENANCE_URL:?set DATABASE_MAINTENANCE_URL in .env}
+      JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET in .env}
+      JWT_TTL: ${JWT_TTL:-12h}
+      OBJECT_STORAGE_DIR: /app/data/photos
+      OBJECT_STORAGE_URL: https://${DOMAIN:?set DOMAIN in .env}
+      TZ: ${TZ:-America/Lima}
+    volumes:
+      - photos:/app/data/photos
+      # Destino de `./maintenance backup --dir /var/backups/pos`: el respaldo sobrevive a la
+      # recreación del contenedor y es lo que el runbook copia fuera del host.
+      - backups:/var/backups/pos
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/healthz >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+  caddy:
+    build:
+      context: .
+      dockerfile: web/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      api:
+        condition: service_started
+    environment:
+      DOMAIN: ${DOMAIN:?set DOMAIN in .env}
+      METRICS_ALLOW_CIDR: ${METRICS_ALLOW_CIDR:-}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp" # HTTP/3
+    volumes:
+      # El certificado y su cuenta ACME viven en volúmenes: sin ellos, cada recreación pide un
+      # certificado nuevo y agota el límite de Let's Encrypt.
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  pgdata:
+  photos:
+  backups:
+  caddy_data:
+  caddy_config:

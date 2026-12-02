@@ -45,6 +45,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -336,48 +337,61 @@ func run() error {
 	// negocio: `GET /metrics` se suma a /healthz y /readyz fuera de docs/BACKEND.md §4.
 	requestMetrics := metrics.NewRegistry(metrics.DefaultSampleCapacity)
 
+	router := httpx.NewRouterWithMetrics(logger, readiness, requestMetrics, httpx.WithMetrics(requestMetrics), httpx.WithRoutes(func(mux *http.ServeMux) {
+		mux.Handle("POST /auth/login", login)
+		// Y la ruta pre-auth del dueño: contraseña maestra del tenant, sin middleware.
+		mux.Handle("POST /auth/admin-login", adminLogin)
+		// El middleware de token es el único camino por el que este handler se entera de su
+		// tenant: leerlo del cuerpo o de un encabezado no existe en el contrato
+		// (ARCHITECTURE.md:23).
+		mux.Handle("POST /auth/device-bind", identity.RequireAccessToken(issuer, deviceBind))
+		// El catálogo por tenant: las tres rutas de /products detrás del MISMO middleware,
+		// y el tenant y el usuario salen de los claims del token para las tres.
+		mux.Handle("GET /products", identity.RequireAccessToken(issuer, products))
+		mux.Handle("POST /products", identity.RequireAccessToken(issuer, products))
+		mux.Handle("PATCH /products/{id}", identity.RequireAccessToken(issuer, products))
+		// La mediación read-only del catálogo global: autenticada como el resto, y
+		// respondiendo a lo sumo UN producto por gtin (docs/DATABASE.md §5.6).
+		mux.Handle("GET /gtin-lookup", identity.RequireAccessToken(issuer, gtinLookup))
+		// El cierre de venta: tenant y usuario SOLO por los claims del token (§4.9).
+		mux.Handle("POST /sales", identity.RequireAccessToken(issuer, sales))
+		// La anulación: el `{id}` de la ruta es la venta ORIGINAL; el id de la fila
+		// compensatoria viaja en el cuerpo junto con la fecha de negocio del original.
+		mux.Handle("POST /sales/{id}/void", identity.RequireAccessToken(issuer, salesVoid))
+		// El cierre de caja: proyección del ledger por método y conteo del operador
+		// (§4.13), con el duplicado de fecha como no-op silencioso (§6.9).
+		mux.Handle("POST /cash-closes", identity.RequireAccessToken(issuer, cashCloses))
+		// El pull incremental del dispositivo: catálogo y cuentas con `updated_at`
+		// posterior al cursor, tombstones incluidos, y un cursor que avanza solo al
+		// máximo realmente entregado (docs/BACKEND.md §4.8; docs/DATABASE.md §7.3).
+		mux.Handle("GET /sync/cursor", identity.RequireAccessToken(issuer, syncCursor))
+		// El upload de fotos: multipart, 200 con la URL pública del objeto y NINGÚN byte
+		// en la base (docs/BACKEND.md §10.3).
+		mux.Handle("POST /photos", identity.RequireAccessToken(issuer, photosHandler))
+		// La cartera de deudores y el movimiento de fiado: el tenant sale SOLO de los
+		// claims del token, y el saldo que viaja es el computado, nunca una columna
+		// (docs/BACKEND.md §4.11, §4.12).
+		mux.Handle("GET /fiado-accounts", identity.RequireAccessToken(issuer, fiadoAccounts))
+		// La merma del rol Admin: delta negativo, motivo exacto y stock aditivo (Sprint 8,
+		// W8-BE-2, docs/BACKEND.md §4.14). Uno de los seis POST encolables.
+		mux.Handle("POST /stock-adjustments", identity.RequireAccessToken(issuer, stockAdjustments))
+		mux.Handle("POST /fiado-movements", identity.RequireAccessToken(issuer, fiadoMovements))
+	}))
+
+	// CORS es una decisión de despliegue, no un valor por defecto: con la PWA y el API en el
+	// mismo origen —el camino de un solo host— la variable está vacía y el router se sirve tal
+	// cual. Con la PWA en Vercel y el API en un PaaS, la lista nombra ese origen exacto
+	// (`CORS_ALLOWED_ORIGINS=https://pos.vercel.app`).
+	corsOrigins := httpx.ParseCORSOrigins(os.Getenv("CORS_ALLOWED_ORIGINS"))
+	if len(corsOrigins) > 0 {
+		// Los nombres de origen no son secretos y saberlos es lo que permite diagnosticar un
+		// preflight rechazado; el token y los DSN nunca se registran.
+		logger.Info("cors enabled", "origins", strings.Join(corsOrigins, ","))
+	}
+
 	server := &http.Server{
-		Addr: cfg.HTTPAddr,
-		Handler: httpx.NewRouterWithMetrics(logger, readiness, requestMetrics, httpx.WithMetrics(requestMetrics), httpx.WithRoutes(func(mux *http.ServeMux) {
-			mux.Handle("POST /auth/login", login)
-			// Y la ruta pre-auth del dueño: contraseña maestra del tenant, sin middleware.
-			mux.Handle("POST /auth/admin-login", adminLogin)
-			// El middleware de token es el único camino por el que este handler se entera de su
-			// tenant: leerlo del cuerpo o de un encabezado no existe en el contrato
-			// (ARCHITECTURE.md:23).
-			mux.Handle("POST /auth/device-bind", identity.RequireAccessToken(issuer, deviceBind))
-			// El catálogo por tenant: las tres rutas de /products detrás del MISMO middleware,
-			// y el tenant y el usuario salen de los claims del token para las tres.
-			mux.Handle("GET /products", identity.RequireAccessToken(issuer, products))
-			mux.Handle("POST /products", identity.RequireAccessToken(issuer, products))
-			mux.Handle("PATCH /products/{id}", identity.RequireAccessToken(issuer, products))
-			// La mediación read-only del catálogo global: autenticada como el resto, y
-			// respondiendo a lo sumo UN producto por gtin (docs/DATABASE.md §5.6).
-			mux.Handle("GET /gtin-lookup", identity.RequireAccessToken(issuer, gtinLookup))
-			// El cierre de venta: tenant y usuario SOLO por los claims del token (§4.9).
-			mux.Handle("POST /sales", identity.RequireAccessToken(issuer, sales))
-			// La anulación: el `{id}` de la ruta es la venta ORIGINAL; el id de la fila
-			// compensatoria viaja en el cuerpo junto con la fecha de negocio del original.
-			mux.Handle("POST /sales/{id}/void", identity.RequireAccessToken(issuer, salesVoid))
-			// El cierre de caja: proyección del ledger por método y conteo del operador
-			// (§4.13), con el duplicado de fecha como no-op silencioso (§6.9).
-			mux.Handle("POST /cash-closes", identity.RequireAccessToken(issuer, cashCloses))
-			// El pull incremental del dispositivo: catálogo y cuentas con `updated_at`
-			// posterior al cursor, tombstones incluidos, y un cursor que avanza solo al
-			// máximo realmente entregado (docs/BACKEND.md §4.8; docs/DATABASE.md §7.3).
-			mux.Handle("GET /sync/cursor", identity.RequireAccessToken(issuer, syncCursor))
-			// El upload de fotos: multipart, 200 con la URL pública del objeto y NINGÚN byte
-			// en la base (docs/BACKEND.md §10.3).
-			mux.Handle("POST /photos", identity.RequireAccessToken(issuer, photosHandler))
-			// La cartera de deudores y el movimiento de fiado: el tenant sale SOLO de los
-			// claims del token, y el saldo que viaja es el computado, nunca una columna
-			// (docs/BACKEND.md §4.11, §4.12).
-			mux.Handle("GET /fiado-accounts", identity.RequireAccessToken(issuer, fiadoAccounts))
-			// La merma del rol Admin: delta negativo, motivo exacto y stock aditivo (Sprint 8,
-			// W8-BE-2, docs/BACKEND.md §4.14). Uno de los seis POST encolables.
-			mux.Handle("POST /stock-adjustments", identity.RequireAccessToken(issuer, stockAdjustments))
-			mux.Handle("POST /fiado-movements", identity.RequireAccessToken(issuer, fiadoMovements))
-		})),
+		Addr:              cfg.HTTPAddr,
+		Handler:           httpx.WithCORS(corsOrigins, router),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		WriteTimeout:      60 * time.Second,

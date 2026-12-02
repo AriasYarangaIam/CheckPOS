@@ -1,3 +1,4 @@
+import { apiBase } from '@/lib/apiBase'
 import { offlineSessionVerdict, type OfflineWindowVerdict } from '@/auth/offlineSession'
 import { createPinSalt, derivePinVerifier, pinMatches, toBase64 } from '@/auth/pinVerifier'
 import { getPosDatabase, type DeviceSessionRow, type PosDatabase } from '@/db/posDatabase'
@@ -192,7 +193,7 @@ export async function bindDeviceSession(
     throw new Error('No hay `fetch` para llamar al bind del dispositivo')
   }
 
-  const response = await fetchImpl(`${input.baseUrl ?? ''}/auth/device-bind`, {
+  const response = await fetchImpl(`${input.baseUrl ?? apiBase()}/auth/device-bind`, {
     method: 'POST',
     headers: {
       'content-type': 'application/json',

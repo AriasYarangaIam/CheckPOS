@@ -1,3 +1,4 @@
+import { apiBase } from '@/lib/apiBase'
 import type { CashCloseRow, IdempotencyQueueRow } from '@/db/posDatabase'
 import {
   CASH_CLOSE_METHODS,
@@ -187,7 +188,7 @@ export async function readReceivable(input: {
 
   let response: Response | undefined
   try {
-    response = await network(`${input.baseUrl ?? ''}/fiado-accounts`, {
+    response = await network(`${input.baseUrl ?? apiBase()}/fiado-accounts`, {
       method: 'GET',
       headers: { authorization: `Bearer ${token}` },
     })
