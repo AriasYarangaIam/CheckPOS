@@ -1,3 +1,4 @@
+import { apiBase } from '@/lib/apiBase'
 import { getPosDatabase, type PosDatabase, type ProductRow } from '@/db/posDatabase'
 import { boundedCatalogRows, MAX_LOCAL_PRODUCTS } from '@/db/quota'
 
@@ -119,7 +120,7 @@ export async function syncCatalogFromApi(input: SyncCatalogInput): Promise<Produ
     throw new Error('No hay `fetch` para pedir el catálogo del tenant')
   }
 
-  const response = await fetchImpl(`${input.baseUrl ?? ''}/products`, {
+  const response = await fetchImpl(`${input.baseUrl ?? apiBase()}/products`, {
     headers: { authorization: `Bearer ${input.token}` },
   })
 

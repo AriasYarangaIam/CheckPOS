@@ -1,3 +1,4 @@
+import { apiBase } from '@/lib/apiBase'
 import {
   getPosDatabase,
   type CashCloseRow,
@@ -351,7 +352,7 @@ export async function submitCashClose(input: SubmitCashCloseInput): Promise<Cash
     let response: Response
 
     try {
-      response = await fetchImpl(`${input.baseUrl ?? ''}/cash-closes`, {
+      response = await fetchImpl(`${input.baseUrl ?? apiBase()}/cash-closes`, {
         method: 'POST',
         headers,
         body,
