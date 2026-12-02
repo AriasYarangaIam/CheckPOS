@@ -64,6 +64,30 @@ despliegue no está sano hasta que `/readyz` responde 200.
 - [x] **T8** `docs/DEPLOY.md`: runbook de primer despliegue, rotación de secretos, verificación y rollback. RUTA: inline. S: S1, S6.
 - [x] **T9** Verificación: ambos artefactos construyen, `compose config` válido, smoke real contra la pila local. RUTA: inline. S: S2, S5, S6.
 
+### S7 — Decisión posterior del usuario (verbatim, 2026-12-02)
+
+> Me podrías explicar un poco mejor lo que necesitas, ya que tal parece me pides un dominio (cosa que, según mi error, debería haberte indicado que sea en vercel el despliegue, el back-end manejarlo en otro BAAS).
+
+> ¿Por cuál camino vamos? — **Vercel + PaaS (recomendado)**
+
+Con su preview aceptado:
+
+> Vercel → PWA (vercel.app, HTTPS) · Railway/Render → Dockerfile del API · Neon/Supabase → PostgreSQL (roles + RLS) · Cron del PaaS → backup + retención
+> Cambio de código: CORS + VITE_API_BASE_URL
+
+Y la autorización de publicar: **«Sí, push y PR ahora»**.
+
+### S8 — La corrección de dirección, registrada sin adornos
+
+Los artefactos del §1 (`docker-compose.prod.yml`, `Caddyfile`) describen el camino de un solo host.
+El camino elegido después es Vercel más PaaS, así que se agregó el trabajo que ese camino exige —no
+se reescribió nada—: allowlist CORS en el servidor y base configurable en el cliente. El
+`Dockerfile` sirve a los dos caminos, y la corrección de credenciales de T2 no depende de ninguno.
+
+- [x] **T10** CORS con allowlist exacta y preflight (`internal/platform/httpx/cors.go`), cableado por `CORS_ALLOWED_ORIGINS` — RUTA: inline. S: S7.
+- [x] **T11** Base del API en el cliente (`web/src/lib/apiBase.ts`) aplicada como valor por defecto de los diez módulos que llaman al servidor — RUTA: inline. S: S7.
+- [x] **T12** `web/vercel.json` y §9 de `docs/DEPLOY.md` con el orden de despliegue y su verificación — RUTA: inline. S: S7, S8.
+
 ## Decisiones de implementación
 
 - **D1** — Un solo origen. El proxy enruta por prefijo de ruta a `api:8080` y todo lo demás al
@@ -89,3 +113,6 @@ despliegue no está sano hasta que `/readyz` responde 200.
 - **L8** (dos defectos encontrados por el smoke, no por lectura): (a) `command:` no reemplaza el `ENTRYPOINT ./api` de la imagen, así que el job de migraciones ejecutaba `./api ./migrate up` y validaba la configuración del servidor — se corrigió con `entrypoint: ["./migrate"]`; (b) `cmd/migrate` valida la configuración compartida, así que el job necesita los cinco DSN y `JWT_SECRET` para fallar antes que el API, no después. Ambos quedaron fijados en `docker-compose.prod.yml` y el smoke los cubre.
 - **L9** (evidencia de la unidad de seguridad): `go test ./internal/platform/postgres/ -run 'TestRuntimeRoles|TestRotateRuntimeRolePasswords'` verde con cuatro pruebas, incluida la rotación real contra PostgreSQL (crea un rol `pos_test_*` dedicado, rota dos veces y verifica que la contraseña anterior ya no abre sesión). RED observado antes de implementar (`undefined: postgres.RuntimeRoles`) y, durante la implementación, dos correcciones guiadas por el propio servidor: `ALTER ROLE ... PASSWORD` no acepta marcadores de posición y `format()` necesita `::text` en sus parámetros.
 - **L10** (suites tras el bloque): `go build ./...` y `go test ./...` exit 0 con PostgreSQL arriba; `npx tsc --noEmit` exit 0; `docker compose config -q` exit 0 con un `.env` de prueba; `sh -n scripts/generate-secrets.sh` exit 0.
+- **L11** (verificación cross-origin real, 2026-12-02): imagen del API reconstruida con el código de CORS y ejecutada contra PostgreSQL real. Preflight `OPTIONS /sales` desde `https://pos-system-saas.vercel.app` → **204** con `Access-Control-Allow-Origin`, `Allow-Methods: GET, POST, PATCH`, `Allow-Headers: authorization, content-type, x-request-id`, `Max-Age: 600` y `Vary: Origin`; preflight desde un origen no listado → **403**; `GET /products` con Bearer inválido → **401** con `Access-Control-Allow-Origin` y `Access-Control-Expose-Headers: X-Request-Id`. Primer intento con la imagen vieja respondió 404 al preflight: se reconstruyó antes de concluir. Contenedor e imagen de prueba eliminados.
+- **L12** (suites del bloque cross-origin): `go test ./...` exit 0 con PostgreSQL arriba; `npx vitest run` 55 archivos / 493 pruebas exit 0; `npx tsc --noEmit` exit 0. Seis pruebas de CORS y siete de `apiBase` fijan el comportamiento.
+- **L13** (slice y dirección): `feat/deploy-production` acumula tres commits (`bdb61fe` seguridad, `0a17a58` contenedores, `b1d3649` cross-origin) y el PR #67. El siguiente bloque va como cadena de PRs desde `develop`.
