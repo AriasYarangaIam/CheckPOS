@@ -39,5 +39,6 @@ export default defineConfig({
     // jsdom no trae `crypto.subtle` y el verificador local del PIN deriva con
     // PBKDF2 (ver `src/test-setup.ts`).
     setupFiles: ['./src/test-setup.ts'],
+    execArgv: ['--import', new URL('./vitest.preload.mjs', import.meta.url).href],
   },
 })

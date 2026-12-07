@@ -2,7 +2,7 @@
 import 'fake-indexeddb/auto'
 
 import Dexie from 'dexie'
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, it } from 'vitest'
 
 import { POS_DATABASE_NAME, PosDatabase, type CartRow } from '@/db/posDatabase'
@@ -46,6 +46,7 @@ function freshDatabase(): PosDatabase {
 }
 
 afterEach(async () => {
+  cleanup()
   await Promise.all([...createdNames].map((name) => Dexie.delete(name)))
   createdNames.clear()
 })
@@ -71,8 +72,11 @@ describe('CartPanel', () => {
 
     render(<CartPanel database={database} />)
 
-    expect(screen.getByTestId('cart-panel-empty').textContent).toBe('El carrito está vacío.')
+    await waitFor(() => {
+      expect(screen.getByTestId('cart-panel-empty').textContent).toBe('El carrito está vacío.')
+    })
 
+    cleanup()
     database.close()
   })
 
@@ -88,10 +92,16 @@ describe('CartPanel', () => {
     await waitFor(async () => expect((await database.cart.toArray())[0]?.qty).toBe('3'))
 
     fireEvent.click(screen.getByRole('button', { name: 'Quitar una unidad de Pan francés' }))
+    await waitFor(async () => expect((await database.cart.toArray())[0]?.qty).toBe('2'))
+    fireEvent.click(screen.getByRole('button', { name: 'Quitar una unidad de Pan francés' }))
+    await waitFor(async () => expect((await database.cart.toArray())[0]?.qty).toBe('1'))
     fireEvent.click(screen.getByRole('button', { name: 'Quitar una unidad de Pan francés' }))
 
     // Quedar debajo de la cantidad mínima quita la línea del todo.
     await waitFor(async () => expect(await database.cart.count()).toBe(0))
+    await waitFor(() => {
+      expect(screen.getByTestId('cart-panel-empty')).toBeTruthy()
+    })
 
     database.close()
   })

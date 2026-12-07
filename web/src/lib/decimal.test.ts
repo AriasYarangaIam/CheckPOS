@@ -57,6 +57,8 @@ describe('addUnit and subtractUnit', () => {
     // significa «la línea tiene que irse», no «cantidad cero».
     expect(subtractUnit({ numerator: 500, scale: 3 })).toBeNull()
     expect(subtractUnit({ numerator: 2750, scale: 3 })).toEqual({ numerator: 1750, scale: 3 })
+    expect(subtractUnit({ numerator: 3, scale: 0 })).toEqual({ numerator: 2, scale: 0 })
+    expect(subtractUnit({ numerator: 2, scale: 0 })).toEqual({ numerator: 1, scale: 0 })
     expect(subtractUnit({ numerator: 1, scale: 0 })).toBeNull()
   })
 })

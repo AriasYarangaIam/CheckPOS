@@ -66,10 +66,7 @@ export function addUnit(qty: DecimalQty): DecimalQty {
 export function subtractUnit(qty: DecimalQty): DecimalQty | null {
   const numerator = qty.numerator - 10 ** qty.scale
 
-  if (
-    numerator < SMALLEST_QTY.numerator * 10 ** (qty.scale - SMALLEST_QTY.scale) ||
-    qty.scale < SMALLEST_QTY.scale
-  ) {
+  if (numerator * 10 ** SMALLEST_QTY.scale < SMALLEST_QTY.numerator * 10 ** qty.scale) {
     return null
   }
 
