@@ -51,8 +51,24 @@ afterEach(async () => {
  * que no existe una aserción de tiempo de ejecución equivalente.
  */
 const CART_LINES: readonly CartRow[] = [
-  { id: 'line-1', product_id: 'prod-1', qty: 2, unit_price_cents: 350 },
-  { id: 'line-2', product_id: 'prod-2', qty: 1, unit_price_cents: 1250 },
+  {
+    id: 'line-1',
+    product_id: 'prod-1',
+    qty: '2',
+    unit_price_cents: 350,
+    name: 'Arroz Costeño 1kg',
+    uom: 'unit',
+    voided: false,
+  },
+  {
+    id: 'line-2',
+    product_id: 'prod-2',
+    qty: '1',
+    unit_price_cents: 1250,
+    name: 'Aceite Primor 900ml',
+    uom: 'unit',
+    voided: false,
+  },
 ]
 
 const QUEUED_EVENTS: readonly IdempotencyQueueRow[] = [
@@ -62,6 +78,12 @@ const QUEUED_EVENTS: readonly IdempotencyQueueRow[] = [
     payload: JSON.stringify({ total_cents: 1950, payment_method: 'efectivo' }),
     status: 'pending',
     created_at: '2026-10-15T09:15:00.000Z',
+    operation: 'sale',
+    business_date: '2026-10-15',
+    sale_id: 'sale-0001',
+    payment_method: 'cash',
+    total_cents: 1950,
+    last_error: null,
   },
   {
     id: 'event-2',
@@ -69,6 +91,12 @@ const QUEUED_EVENTS: readonly IdempotencyQueueRow[] = [
     payload: JSON.stringify({ total_cents: 480, payment_method: 'yape' }),
     status: 'completed',
     created_at: '2026-10-15T09:21:30.000Z',
+    operation: 'sale',
+    business_date: '2026-10-15',
+    sale_id: 'sale-0002',
+    payment_method: 'yape',
+    total_cents: 480,
+    last_error: null,
   },
 ]
 
@@ -121,6 +149,20 @@ const DECLARED_STORES: readonly {
   // Versión 2 (W2-FE-1): una fila, la sesión offline de este dispositivo. Sin
   // índices: se lee por su clave primaria y nada más.
   { table: 'device_session', primaryKey: 'id', indexes: [] },
+  // Versión 3 (W5-FE-2): el cierre de caja local. La clave es la fecha de
+  // negocio —un cierre por fecha, como la UNIQUE del servidor— e `id` queda
+  // como índice para rastrear el cierre acusado desde su fila.
+  { table: 'cash_closes', primaryKey: 'closed_on', indexes: ['id'] },
+  // Versión 4 (W7-FE-1): el registro de deudores del dispositivo. Sin saldo: el
+  // saldo es la suma de `fiado_movements` y se computa (decisión 7 del sprint 7).
+  { table: 'fiado_accounts', primaryKey: 'id', indexes: ['name', 'phone'] },
+  // Versión 4 (W7-FE-1): el ledger firmado local. `fiado_account_id` sirve el
+  // detalle de una cuenta y `created_at` el orden del historial.
+  { table: 'fiado_movements', primaryKey: 'id', indexes: ['fiado_account_id', 'created_at'] },
+  // Versión 5 (W9-BE-1): muestras de desempeño del dispositivo. La clave es un
+  // autoincremento local y `kind` separa las dos mediciones; `recorded_at` ordena
+  // la exportación de la bitácora del piloto.
+  { table: 'performance_samples', primaryKey: 'id', indexes: ['kind', 'recorded_at'] },
 ]
 
 /** Clave primaria y caminos de índice declarados, tabla por tabla. */
@@ -168,11 +210,15 @@ describe('PosDatabase schema', () => {
     // Criterio de W1-FE-4: lo local es el catálogo del tenant, el carrito y la
     // cola. Un volcado del catálogo global no tiene tabla acá (DATABASE.md:160).
     // W2-FE-1 sumó una sola tienda —la sesión offline del dispositivo—, que no
-    // es catálogo.
+    // es catálogo. W5-FE-2 sumó el cierre de caja local, que tampoco lo es.
     expect(declared.map((entry) => entry.name).sort()).toEqual([
       'cart',
+      'cash_closes',
       'device_session',
+      'fiado_accounts',
+      'fiado_movements',
       'idempotency_queue',
+      'performance_samples',
       'products',
     ])
 
@@ -286,18 +332,54 @@ describe('PosDatabase persistence across a reload', () => {
     }
   })
 
+  it('keeps one local cash close per business date across a reload', async () => {
+    /*
+     * W5-FE-2: la clave de la tienda es la fecha de negocio, así que un
+     * segundo cierre de la misma fecha reemplaza al primero en lugar de
+     * convivir con él —la misma regla de la UNIQUE del servidor— y una recarga
+     * de la PWA vuelve a encontrar el cierre para poner el arqueo en lectura.
+     */
+    const database = freshDatabase()
+    await database.open()
+    await database.cash_closes.put({
+      id: 'cierre-local',
+      closed_on: '2026-10-20',
+      created_at: '2026-10-20T22:00:00.000Z',
+      counts: JSON.stringify([]),
+      acknowledged: false,
+    })
+    await database.cash_closes.put({
+      id: 'cierre-que-ya-existia',
+      closed_on: '2026-10-20',
+      created_at: '2026-10-20T22:05:00.000Z',
+      counts: JSON.stringify([]),
+      acknowledged: true,
+    })
+
+    const reopened = reopen(database)
+
+    try {
+      expect(await reopened.cash_closes.count()).toBe(1)
+      expect((await reopened.cash_closes.get('2026-10-20'))?.id).toBe('cierre-que-ya-existia')
+      // La otra fecha no tiene cierre: el arqueo sigue editable.
+      expect(await reopened.cash_closes.get('2026-10-21')).toBeUndefined()
+    } finally {
+      reopened.close()
+    }
+  })
+
   it('keeps the changes written after a reload', async () => {
     const database = freshDatabase()
     await database.open()
     await database.cart.add(CART_LINES[0])
 
     const reopened = reopen(database)
-    await reopened.cart.update('line-1', { qty: 5 })
+    await reopened.cart.update('line-1', { qty: '5' })
 
     const second = reopen(reopened)
 
     try {
-      expect((await second.cart.get('line-1'))?.qty).toBe(5)
+      expect((await second.cart.get('line-1'))?.qty).toBe('5')
     } finally {
       second.close()
     }
@@ -329,12 +411,13 @@ describe('PosDatabase persistence across a reload', () => {
 })
 
 describe('PosDatabase schema upgrade', () => {
-  it('keeps the version-1 data when the schema rises to version 2', async () => {
+  it('keeps the version-1 data when the schema rises to the current version', async () => {
     /*
-     * W2-FE-1 suma una tienda, la sesión offline del dispositivo. Dexie exige
-     * repetir la declaración completa en cada versión, y acá se prueba que
-     * repetirla de verdad preserva lo escrito: catálogo, carrito y cola se
-     * escriben con el esquema de la versión 1 y se releen con el actual.
+     * W2-FE-1 sumó una tienda (la sesión offline del dispositivo) y W5-FE-2 el
+     * cierre de caja local. Dexie exige repetir la declaración completa en cada
+     * versión, y acá se prueba que repetirla de verdad preserva lo escrito:
+     * catálogo, carrito y cola se escriben con el esquema de la versión 1 y se
+     * releen con el actual.
      */
     nextId += 1
     const name = `${POS_DATABASE_NAME}-upgrade-${nextId}`
@@ -355,14 +438,18 @@ describe('PosDatabase schema upgrade', () => {
     try {
       await upgraded.open()
 
-      expect(upgraded.verno).toBe(2)
+      expect(upgraded.verno).toBe(5)
       expect(await upgraded.products.get('prod-1')).toEqual(LOCAL_PRODUCT)
       expect(await upgraded.cart.orderBy('id').toArray()).toEqual(CART_LINES)
       expect(await upgraded.idempotency_queue.orderBy('id').toArray()).toEqual(QUEUED_EVENTS)
 
-      // La tienda nueva existe y arranca vacía: migrar no inventa una sesión.
-      expect(upgraded.tables.map((table) => table.name).sort()).toContain('device_session')
+      // Las tiendas nuevas existen y arrancan vacías: migrar no inventa una
+      // sesión ni un cierre.
+      expect(upgraded.tables.map((table) => table.name).sort()).toEqual(
+        expect.arrayContaining(['cash_closes', 'device_session', 'performance_samples']),
+      )
       expect(await upgraded.device_session.count()).toBe(0)
+      expect(await upgraded.cash_closes.count()).toBe(0)
     } finally {
       upgraded.close()
     }

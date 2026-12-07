@@ -14,14 +14,25 @@
 //	GET  /healthz      sondeo de vida: 200 sin consultar ninguna dependencia
 //	GET  /readyz       sondeo de preparación: 200 si los dos pools responden, 503 si no
 //	POST /auth/login   ruta pre-auth: 200 con el access token de empleado, 401 genérico
+//	POST /auth/admin-login  ruta pre-auth del dueño: 200 con el token y el nombre del tenant,
+//	                       401 genérico constante (Sprint 8, W8-BE-1)
 //	POST /auth/device-bind  ruta autenticada: 200 con el dispositivo y su ventana offline,
 //	                        401 si el access token falta o no verifica
 //	GET  /products          rutas autenticadas del catálogo por tenant (Sprint 3, W3-BE-1)
 //	POST /products          —la digitalización del catálogo vive en `products`, con uom
 //	PATCH /products/{id}     columna tipada, stock inmutable por la superficie y LWW
 //	GET  /gtin-lookup       mediación read-only del catálogo global (Sprint 3, W3-BE-2)
+//	POST /sales             cierre de venta congelado y transaccional (Sprint 4, W4-BE-1)
+//	POST /sales/{id}/void   anulación como evento compensatorio (Sprint 5, W5-BE-2)
+//	POST /cash-closes       cierre de caja: proyección F8 por método (Sprint 5, W5-BE-1)
 //	POST /photos            upload multipart: 200 con la URL del objeto, sin bytes en la
 //	                        base (Sprint 3, W3-BE-3, docs/BACKEND.md §10.3)
+//	GET  /fiado-accounts    cartera de deudores: saldo computado e historial firmado
+//	                        (Sprint 7, W7-BE-1/W7-BE-3, docs/BACKEND.md §4.12)
+//	POST /fiado-movements   cargo o abono firmado con upsert atómico del deudor dentro de la
+//	                        transacción del claim (Sprint 7, W7-BE-2, §4.11)
+//	POST /stock-adjustments merma con delta negativo y motivo exacto sobre el log del stock
+//	                        (Sprint 8, W8-BE-2, §4.14)
 //
 // SIGINT y SIGTERM disparan un apagado ordenado: el servidor deja de aceptar conexiones
 // y espera las peticiones en vuelo antes de cerrar los pools.
@@ -39,13 +50,18 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/AriasYarangaIam/CheckPOS/internal/cashclose"
 	"github.com/AriasYarangaIam/CheckPOS/internal/catalog"
+	"github.com/AriasYarangaIam/CheckPOS/internal/fiado"
 	"github.com/AriasYarangaIam/CheckPOS/internal/identity"
+	"github.com/AriasYarangaIam/CheckPOS/internal/ledger"
 	"github.com/AriasYarangaIam/CheckPOS/internal/photos"
 	"github.com/AriasYarangaIam/CheckPOS/internal/platform/config"
 	"github.com/AriasYarangaIam/CheckPOS/internal/platform/httpx"
 	"github.com/AriasYarangaIam/CheckPOS/internal/platform/logging"
+	"github.com/AriasYarangaIam/CheckPOS/internal/platform/metrics"
 	"github.com/AriasYarangaIam/CheckPOS/internal/platform/postgres"
+	"github.com/AriasYarangaIam/CheckPOS/internal/synccursor"
 )
 
 // shutdownTimeout es lo que se espera a las peticiones en vuelo antes de cerrar. Es
@@ -190,6 +206,20 @@ func run() error {
 		return err
 	}
 
+	// El login de administrador (Sprint 8, W8-BE-1) es la SEGUNDA credencial del proceso: la
+	// misma lectura pre-auth resuelve el teléfono, y lo que se verifica es la contraseña maestra
+	// del tenant con el rol `pos_auth` —cuya concesión es por columna—. El token lleva el claim
+	// `role:"admin"`, el único marcador administrativo del contrato (docs/BACKEND.md §4.4).
+	adminLogin, err := identity.NewAdminLoginHandler(
+		identity.NewPostgresUserDirectory(authPool),
+		identity.NewPostgresTenantDirectory(authPool),
+		issuer,
+		logger,
+	)
+	if err != nil {
+		return err
+	}
+
 	// El pool de datos entra al helper de transacción de tenant, que es la disciplina de TIPOS
 	// de la ruta de datos de negocio: `TenantPool` no ofrece ninguna forma de consultar sin
 	// contexto (internal/platform/postgres/tenant.go), y `POST /auth/device-bind` es su primer
@@ -218,6 +248,77 @@ func run() error {
 		return err
 	}
 
+	// El cierre de venta (Sprint 4, W4-BE-1) corre sobre el MISMO pool de negocio: la
+	// venta apendiza `sales` + `sale_lines` + `stock_adjustments` dentro de una sola
+	// transacción de tenant (docs/BACKEND.md §4.9). El store es el único camino de datos
+	// de `sales`.
+	saleStore := ledger.NewPostgresSaleStore(postgres.NewTenantPool(pool))
+
+	sales, err := ledger.NewSalesHandler(saleStore, logger)
+	if err != nil {
+		return err
+	}
+
+	// La anulación (Sprint 5, W5-BE-2) es el MISMO camino de datos de `sales`: una fila
+	// compensatoria `kind = 'void'` más la reversa de stock por Catalog, en una sola
+	// transacción de tenant (docs/BACKEND.md §4.10).
+	salesVoid, err := ledger.NewSaleVoidHandler(saleStore, logger)
+	if err != nil {
+		return err
+	}
+
+	// El cierre de caja (Sprint 5, W5-BE-1) corre sobre el MISMO pool de negocio: proyecta
+	// `sales` con F8 y escribe sus dos tablas dentro de una sola transacción de tenant
+	// (docs/BACKEND.md §4.13). El store es el único camino de datos del cierre.
+	cashCloses, err := cashclose.NewCashCloseHandler(cashclose.NewPostgresCashCloseStore(postgres.NewTenantPool(pool)), logger)
+	if err != nil {
+		return err
+	}
+
+	// El pull por cursor (Sprint 6, W6-BE-3) compone las dos lecturas mutables del
+	// dispositivo —`products` por Catalog y `fiado_accounts` por Fiado— sobre el MISMO pool
+	// de negocio: el cursor solo transporta ediciones de catálogo y registro de deudores,
+	// nunca dinero ni stock (docs/DATABASE.md §7.3, docs/BACKEND.md §4.8).
+	syncCursor, err := synccursor.NewCursorHandler(
+		catalog.NewPostgresProductStore(postgres.NewTenantPool(pool)),
+		fiado.NewPostgresAccountStore(postgres.NewTenantPool(pool)),
+		logger,
+	)
+	if err != nil {
+		return err
+	}
+
+	// El módulo Fiado (Sprint 7, W7-BE-1/W7-BE-2): la cartera con saldo COMPUTADO y el
+	// movimiento firmado con el upsert atómico del deudor dentro de la transacción del claim.
+	// Las dos superficies corren sobre el MISMO pool de negocio: el saldo no es un dato de la
+	// cuenta, es la suma del ledger que el RLS deja ver (docs/BACKEND.md §4.12;
+	// docs/DATABASE.md §7.8).
+	fiadoMovements, err := fiado.NewFiadoMovementHandler(
+		fiado.NewPostgresMovementStore(postgres.NewTenantPool(pool)), logger)
+	if err != nil {
+		return err
+	}
+
+	// La cartera de deudores (Sprint 7, W7-BE-1/W7-BE-3): las cuentas del tenant con su saldo
+	// COMPUTADO y el historial firmado completo, que es también la ruta de restauración tras
+	// reinstalar. El saldo no es un dato de la cuenta: es la suma del ledger que el RLS deja
+	// ver (docs/BACKEND.md §4.12).
+	fiadoAccounts, err := fiado.NewFiadoAccountsHandler(
+		fiado.NewPostgresAccountsStore(postgres.NewTenantPool(pool)), logger)
+	if err != nil {
+		return err
+	}
+
+	// El registro de merma (Sprint 8, W8-BE-2): un delta firmado negativo sobre el log del stock,
+	// con `source = 'manual'` y uno de los tres motivos exactos. Corre sobre el pool de negocio
+	// porque la tabla es del módulo Catalog y el RLS decide qué producto existe para el tenant
+	// (docs/BACKEND.md §4.14; docs/DATABASE.md §4 `stock_adjustments`).
+	stockAdjustments, err := catalog.NewStockAdjustmentHandler(
+		catalog.NewPostgresStockAdjustmentStore(postgres.NewTenantPool(pool)), logger)
+	if err != nil {
+		return err
+	}
+
 	// El almacenamiento de objetos de las fotos (Sprint 3, W3-BE-3, docs/BACKEND.md §10.3):
 	// el store local es la caja fuerte del contrato y el handler NO toca la base —la URL
 	// que devuelve es la única pieza que el cliente mandará después en photo_url.
@@ -231,10 +332,16 @@ func run() error {
 		return err
 	}
 
+	// El registro de latencias del proceso (Sprint 9, W9-BE-1). Es una ruta de operación, no de
+	// negocio: `GET /metrics` se suma a /healthz y /readyz fuera de docs/BACKEND.md §4.
+	requestMetrics := metrics.NewRegistry(metrics.DefaultSampleCapacity)
+
 	server := &http.Server{
 		Addr: cfg.HTTPAddr,
-		Handler: httpx.NewRouter(logger, readiness, httpx.WithRoutes(func(mux *http.ServeMux) {
+		Handler: httpx.NewRouterWithMetrics(logger, readiness, requestMetrics, httpx.WithMetrics(requestMetrics), httpx.WithRoutes(func(mux *http.ServeMux) {
 			mux.Handle("POST /auth/login", login)
+			// Y la ruta pre-auth del dueño: contraseña maestra del tenant, sin middleware.
+			mux.Handle("POST /auth/admin-login", adminLogin)
 			// El middleware de token es el único camino por el que este handler se entera de su
 			// tenant: leerlo del cuerpo o de un encabezado no existe en el contrato
 			// (ARCHITECTURE.md:23).
@@ -247,9 +354,29 @@ func run() error {
 			// La mediación read-only del catálogo global: autenticada como el resto, y
 			// respondiendo a lo sumo UN producto por gtin (docs/DATABASE.md §5.6).
 			mux.Handle("GET /gtin-lookup", identity.RequireAccessToken(issuer, gtinLookup))
+			// El cierre de venta: tenant y usuario SOLO por los claims del token (§4.9).
+			mux.Handle("POST /sales", identity.RequireAccessToken(issuer, sales))
+			// La anulación: el `{id}` de la ruta es la venta ORIGINAL; el id de la fila
+			// compensatoria viaja en el cuerpo junto con la fecha de negocio del original.
+			mux.Handle("POST /sales/{id}/void", identity.RequireAccessToken(issuer, salesVoid))
+			// El cierre de caja: proyección del ledger por método y conteo del operador
+			// (§4.13), con el duplicado de fecha como no-op silencioso (§6.9).
+			mux.Handle("POST /cash-closes", identity.RequireAccessToken(issuer, cashCloses))
+			// El pull incremental del dispositivo: catálogo y cuentas con `updated_at`
+			// posterior al cursor, tombstones incluidos, y un cursor que avanza solo al
+			// máximo realmente entregado (docs/BACKEND.md §4.8; docs/DATABASE.md §7.3).
+			mux.Handle("GET /sync/cursor", identity.RequireAccessToken(issuer, syncCursor))
 			// El upload de fotos: multipart, 200 con la URL pública del objeto y NINGÚN byte
 			// en la base (docs/BACKEND.md §10.3).
 			mux.Handle("POST /photos", identity.RequireAccessToken(issuer, photosHandler))
+			// La cartera de deudores y el movimiento de fiado: el tenant sale SOLO de los
+			// claims del token, y el saldo que viaja es el computado, nunca una columna
+			// (docs/BACKEND.md §4.11, §4.12).
+			mux.Handle("GET /fiado-accounts", identity.RequireAccessToken(issuer, fiadoAccounts))
+			// La merma del rol Admin: delta negativo, motivo exacto y stock aditivo (Sprint 8,
+			// W8-BE-2, docs/BACKEND.md §4.14). Uno de los seis POST encolables.
+			mux.Handle("POST /stock-adjustments", identity.RequireAccessToken(issuer, stockAdjustments))
+			mux.Handle("POST /fiado-movements", identity.RequireAccessToken(issuer, fiadoMovements))
 		})),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       30 * time.Second,

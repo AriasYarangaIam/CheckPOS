@@ -1,5 +1,7 @@
 import Dexie, { type Table } from 'dexie'
 
+import type { TenderMethod } from '@/sales/tenderMethods'
+
 /**
  * Esquema de la base local (docs/FRONTEND.md TASK 2.1). Guarda tres cosas y
  * solo tres: la proyección local del catálogo del tenant, el carrito en curso y
@@ -31,13 +33,33 @@ export interface ProductRow {
   readonly category: string | null
 }
 
-/** Línea del carrito en curso. */
+/**
+ * Línea del carrito en curso. Los campos del comercio viajan congelados al
+ * agregar la línea («name», «uom», precio): es exactamente la forma §4.9 que
+ * `POST /sales` pide congelada, así que el cierre la serializa tal cual
+ * (docs/DATABASE.md §4.9 `sale_lines`).
+ */
 export interface CartRow {
   readonly id: string
   readonly product_id: string
-  readonly qty: number
+  /**
+   * Cantidad en el TEXTO exacto del contrato (§2.4): «1», «0.500», «2.750».
+   * El importe de línea lo redondea el cierre half-up sobre esta mantisa
+   * (`@/lib/decimal`).
+   */
+  readonly qty: string
   /** Precio congelado al agregar la línea, en centavos enteros. */
   readonly unit_price_cents: number
+  /** Nombre del producto congelado al agregar la línea. */
+  readonly name: string
+  /** Unidad de medida congelada al agregar la línea (`unit`, `kg`, …). */
+  readonly uom: string
+  /**
+   * Línea anulada en mostrador: la fila permanece visible (tachada) y sale de
+   * los importes y del cierre. La venta nunca viaja con una línea nula: el
+   * cierre solo toma las líneas que no están anuladas.
+   */
+  readonly voided: boolean
 }
 
 /**
@@ -48,7 +70,24 @@ export interface CartRow {
  */
 export type QueueStatus = 'pending' | 'in_flight' | 'completed' | 'failed'
 
-/** Evento pendiente de sincronizar, con la clave de idempotencia que lo cubre. */
+/**
+ * Qué evento guarda la fila. La cola nació en el Sprint 1 sin consumidor; el
+ * Sprint 5 la usa para la venta cerrada y el cierre de caja, y el contrato ya
+ * tiene el camino de la anulación (`POST /sales/{id}/void`, sin superficie de
+ * UI todavía).
+ */
+export type QueueOperation = 'product' | 'sale' | 'void' | 'fiado_movement' | 'cash_close' | 'stock_adjustment'
+
+/**
+ * Evento pendiente de sincronizar, con la clave de idempotencia que lo cubre.
+ *
+ * Las columnas de proyección (`business_date`, `payment_method`,
+ * `total_cents`) son copias CONGELADAS del cuerpo serializado, no un segundo
+ * cálculo: el arqueo agrupa por método y fecha de negocio lo que el evento ya
+ * cerró, sin volver a mirar las líneas (`docs/DATABASE.md` §2.3; SPRINTS.md
+ * W5-FE-2). `last_error` conserva el código del servidor que dejó la fila en
+ * `failed`; es informativo y nunca reemplaza al estado.
+ */
 export interface IdempotencyQueueRow {
   readonly id: string
   /** Clave `(tenant_id, key)` de la operación; la unicidad la fija el servidor. */
@@ -58,6 +97,17 @@ export interface IdempotencyQueueRow {
   readonly status: QueueStatus
   /** Marca de tiempo ISO 8601 del encolado. */
   readonly created_at: string
+  readonly operation: QueueOperation
+  /** Fecha de negocio LOCAL congelada por el evento (`YYYY-MM-DD`). */
+  readonly business_date: string
+  /** Venta del evento: la del cierre o la que la anulación compensa. */
+  readonly sale_id: string | null
+  /** Método de pago congelado; el arqueo agrupa por este campo. */
+  readonly payment_method: TenderMethod | null
+  /** Total congelado en centavos enteros; nunca se recomputa de las líneas. */
+  readonly total_cents: number
+  /** Código del último error del servidor, si la fila quedó en `failed`. */
+  readonly last_error: string | null
 }
 
 /**
@@ -89,6 +139,79 @@ export interface DeviceSessionRow {
   readonly pin_verifier: string
 }
 
+/**
+ * Cierre de caja local de UNA fecha de negocio (W5-FE-2; docs/DESIGN.md
+ * §194-198; decisión F37 del sprint). Es lo que vuelve el arqueo de una fecha
+ * ya cerrada de **solo lectura**: reabrir la pantalla muestra el cierre
+ * guardado, no un formulario editable.
+ *
+ * La clave primaria es `closed_on` y no `id`: el contrato tiene UN cierre por
+ * fecha de negocio y tenant (`UNIQUE (tenant_id, closed_on)`), así que la misma
+ * regla se impone acá sin una segunda consulta. `counts` guarda el desglose
+ * serializado de los seis métodos —la proyección local primero y el congelado
+ * del servidor cuando el acuse llega—; `acknowledged` es la única diferencia
+ * entre un cierre que el servidor confirmó y uno que solo existe en el
+ * dispositivo.
+ */
+export interface CashCloseRow {
+  /** `cash_closes.id` del servidor, o el id que el cliente propuso al cerrar. */
+  readonly id: string
+  /** Fecha de negocio LOCAL (`YYYY-MM-DD`); es también la clave primaria. */
+  readonly closed_on: string
+  readonly created_at: string
+  /** `CashCloseCountLine[]` serializado, en el orden fijo de los seis métodos. */
+  readonly counts: string
+  readonly acknowledged: boolean
+}
+
+/**
+ * Cuenta de fiado local: el registro de un deudor (docs/DATABASE.md §4
+ * `fiado_accounts`). NO tiene saldo, ni acá ni en el servidor: el saldo es
+ * `SUM(fiado_movements.amount_cents)` y se computa al leer (decisión 7 del
+ * sprint 7). `updated_at` es la marca de mutación del cliente, el comparador
+ * LWW de §7.4.
+ */
+export interface FiadoAccountRow {
+  readonly id: string
+  readonly name: string
+  readonly phone: string | null
+  readonly created_at: string
+  readonly updated_at: string
+}
+
+/**
+ * Movimiento de fiado local: una fila del ledger firmado (docs/DATABASE.md §4
+ * `fiado_movements`). El signo de `amount_cents` ES el tipo —cargo positivo,
+ * abono negativo— y la fila nunca se edita ni se borra: una anulación escribe
+ * otra fila de signo invertido.
+ */
+export interface FiadoMovementRow {
+  readonly id: string
+  readonly fiado_account_id: string
+  readonly amount_cents: number
+  readonly note: string | null
+  readonly sold_on: string | null
+  readonly sale_id: string | null
+  readonly created_at: string
+}
+
+/**
+ * Muestra de desempeño del dispositivo (Sprint 9, W9-BE-1). Mide lo que el servidor no puede
+ * ver: el tiempo de escaneo a carrito y el de cada drenaje de la cola. `device_id` sale de la
+ * sesión del bind, porque el token del servidor no transporta ese dato.
+ *
+ * `duration_ms` es un entero no negativo: la muestra se redondea al escribir y nunca se
+ * guarda un valor negativo por un reloj que retrocede.
+ */
+export interface PerformanceSampleRow {
+  /** Autoincremento local: la muestra no se sincroniza con el servidor. */
+  readonly id?: number
+  readonly kind: 'scan' | 'flush'
+  readonly duration_ms: number
+  readonly device_id: string
+  readonly recorded_at: string
+}
+
 /** Nombre por defecto de la base. */
 export const POS_DATABASE_NAME = 'pos-saas'
 
@@ -98,6 +221,10 @@ export class PosDatabase extends Dexie {
   cart!: Table<CartRow, string>
   idempotency_queue!: Table<IdempotencyQueueRow, string>
   device_session!: Table<DeviceSessionRow, string>
+  cash_closes!: Table<CashCloseRow, string>
+  fiado_accounts!: Table<FiadoAccountRow, string>
+  fiado_movements!: Table<FiadoMovementRow, string>
+  performance_samples!: Table<PerformanceSampleRow, number>
 
   constructor(name: string = POS_DATABASE_NAME) {
     super(name)
@@ -136,6 +263,66 @@ export class PosDatabase extends Dexie {
       cart: 'id, product_id',
       idempotency_queue: 'id, key, status, created_at',
       device_session: 'id',
+    })
+
+    /*
+     * Versión 3 (W5-FE-2): una sola tienda nueva, el cierre de caja local.
+     *
+     * La clave primaria es `closed_on` porque el contrato tiene UN cierre por
+     * fecha de negocio y tenant (`docs/DATABASE.md` §4 `cash_closes`, D10): la
+     * misma regla queda impuesta por el esquema local. `id` se declara como
+     * índice solo para poder rastrear un cierre acusado desde su fila.
+     *
+     * Las cuatro tiendas anteriores se repiten **idénticas**, con la misma
+     * convención de las versiones 1 y 2: el esquema completo se lee en cada
+     * versión aunque Dexie herede lo que no se repite.
+     */
+    this.version(3).stores({
+      products: 'id, gtin, name, category',
+      cart: 'id, product_id',
+      idempotency_queue: 'id, key, status, created_at',
+      device_session: 'id',
+      cash_closes: 'closed_on, id',
+    })
+
+    /*
+     * Versión 4 (W7-FE-1): las dos tiendas del fiado. `fiado_accounts` guarda el
+     * registro del deudor y `fiado_movements` el ledger firmado; ninguna guarda
+     * un saldo —el saldo es la suma de los movimientos y se computa al leer—.
+     * `fiado_account_id` sirve el detalle de una cuenta y `created_at` el orden
+     * del historial.
+     *
+     * Las cinco tiendas anteriores se repiten **idénticas**, con la misma
+     * convención de las versiones 1 a 3: el esquema completo se lee en cada
+     * versión aunque Dexie herede lo que no se repite.
+     */
+    this.version(4).stores({
+      products: 'id, gtin, name, category',
+      cart: 'id, product_id',
+      idempotency_queue: 'id, key, status, created_at',
+      device_session: 'id',
+      cash_closes: 'closed_on, id',
+      fiado_accounts: 'id, name, phone',
+      fiado_movements: 'id, fiado_account_id, created_at',
+    })
+
+    /*
+     * Versión 5 (W9-BE-1): muestras de desempeño por dispositivo. `kind` separa las dos
+     * mediciones y `recorded_at` ordena la exportación de la bitácora del piloto; el índice
+     * de `kind` evita leer todas las muestras para calcular cada percentil.
+     *
+     * Las siete tiendas anteriores se repiten idénticas, con la convención de las versiones
+     * 1 a 4: el esquema completo se lee en cada versión.
+     */
+    this.version(5).stores({
+      products: 'id, gtin, name, category',
+      cart: 'id, product_id',
+      idempotency_queue: 'id, key, status, created_at',
+      device_session: 'id',
+      cash_closes: 'closed_on, id',
+      fiado_accounts: 'id, name, phone',
+      fiado_movements: 'id, fiado_account_id, created_at',
+      performance_samples: '++id, kind, recorded_at',
     })
   }
 }

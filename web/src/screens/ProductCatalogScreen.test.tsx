@@ -287,8 +287,11 @@ describe('ProductCatalogScreen', () => {
     expect(line).toEqual({
       id: expect.any(String),
       product_id: 'prod-3',
-      qty: 1,
+      qty: '1',
       unit_price_cents: 30,
+      name: 'Pan francés',
+      uom: 'unit',
+      voided: false,
     })
 
     database.close()
@@ -308,5 +311,16 @@ describe('ProductCatalogScreen', () => {
     await database.products.count()
 
     database.close()
+  })
+})
+
+describe('ProductCatalogScreen con la lectura local fallando', () => {
+  it('keeps the segment honest and never escapes the rejection', () => {
+    const database = freshDatabase()
+    database.close()
+
+    render(<ProductCatalogScreen database={database} />)
+
+    expect(screen.getByRole('heading', { name: 'Productos' })).toBeTruthy()
   })
 })
