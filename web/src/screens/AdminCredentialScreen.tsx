@@ -1,3 +1,4 @@
+import { apiBase } from '@/lib/apiBase'
 import { useState } from 'react'
 
 import { saveAdminSession, type AdminSession } from '@/auth/accessSession'
@@ -65,7 +66,7 @@ export function AdminCredentialScreen({
 
     let response: Response
     try {
-      response = await network(`${baseUrl ?? ''}/auth/admin-login`, {
+      response = await network(`${baseUrl ?? apiBase()}/auth/admin-login`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ phone: phone.trim(), master_password: password }),

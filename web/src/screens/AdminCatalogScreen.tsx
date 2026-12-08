@@ -1,3 +1,4 @@
+import { apiBase } from '@/lib/apiBase'
 import { useEffect, useState } from 'react'
 
 import {
@@ -200,7 +201,7 @@ export function AdminCatalogScreen({
     const network = fetchImpl ?? globalThis.fetch
 
     try {
-      const response = await network(`${baseUrl ?? ''}/products/${product.id}`, {
+      const response = await network(`${baseUrl ?? apiBase()}/products/${product.id}`, {
         method: 'PATCH',
         headers: {
           'content-type': 'application/json',

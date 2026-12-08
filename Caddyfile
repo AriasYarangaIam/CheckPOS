@@ -1,0 +1,75 @@
+# Origen único del despliegue (decisión D1).
+#
+# El cliente llama rutas relativas (`/sales`, `/fiado-accounts`, …) y el servidor Go no emite
+# CORS, así que la PWA y el API TIENEN que compartir origen. Este archivo es ese origen: Caddy
+# enruta los prefijos del API al contenedor `api` y todo lo demás al directorio estático, con
+# fallback a `index.html` para las rutas del cliente.
+#
+# `{$DOMAIN}` sin esquema activa el TLS automático de Caddy (Let's Encrypt), que exige los
+# puertos 80 y 443 alcanzables desde internet.
+
+{$DOMAIN} {
+	encode zstd gzip
+
+	header {
+		X-Content-Type-Options nosniff
+		Referrer-Policy strict-origin-when-cross-origin
+		# Sin HSTS a propósito: lo emite Caddy cuando el sitio está realmente servido por HTTPS y
+		# un HSTS prematuro sobre un host de prueba encadena al navegador a un error de TLS.
+		-Server
+	}
+
+	# Rutas de negocio y sondas: son las únicas que existen en el mux del API
+	# (`cmd/api/main.go`). Cualquier ruta nueva del contrato se agrega aquí en el mismo commit
+	# que la monta, o queda sirviendo el fallback de la SPA y devolviendo HTML a un cliente que
+	# esperaba JSON.
+	@api path \
+		/auth/* \
+		/products /products/* \
+		/gtin-lookup \
+		/sales /sales/* \
+		/cash-closes \
+		/sync/* \
+		/photos \
+		/fiado-accounts \
+		/fiado-movements \
+		/stock-adjustments \
+		/healthz /readyz
+
+	handle @api {
+		reverse_proxy api:8080
+	}
+
+	# `/metrics` es una ruta de operación: se expone solo a la red de administración declarada en
+	# `METRICS_ALLOW_CIDR`. Sin la variable, `remote_ip` no coincide con nadie y la ruta responde
+	# 403 en lugar de filtrar percentiles al público.
+	@metrics path /metrics
+	handle @metrics {
+		@allowed remote_ip {$METRICS_ALLOW_CIDR}
+		handle @allowed {
+			reverse_proxy api:8080
+		}
+		respond 403
+	}
+
+	# El service worker y su política se sirven como archivos reales y sin caché: si el fallback
+	# de la SPA los capturara, el dispositivo quedaría fijado a una versión vieja del shell
+	# (`web/public/sw.js` usa `?v=` para invalidar el caché versionado).
+	@serviceWorker path /sw.js /sw-policy.js
+	handle @serviceWorker {
+		root * /srv
+		header Cache-Control "no-cache"
+		file_server
+	}
+
+	# El manifest también es un archivo real; el resto de `/` es la SPA.
+	handle {
+		root * /srv
+
+		@immutable path /assets/*
+		header @immutable Cache-Control "public, max-age=31536000, immutable"
+
+		try_files {path} /index.html
+		file_server
+	}
+}

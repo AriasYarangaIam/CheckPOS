@@ -1,3 +1,4 @@
+import { apiBase } from '@/lib/apiBase'
 import { getPosDatabase, type IdempotencyQueueRow, type PosDatabase } from '@/db/posDatabase'
 import { isStorageQuotaError, StorageQuotaBlockedError } from '@/db/quota'
 import { searchProducts } from '@/screens/AdminInventoryScreen'
@@ -155,7 +156,7 @@ export async function lookupGlobalProduct(
 
   let response: Response
   try {
-    response = await network(`${input.baseUrl ?? ''}/gtin-lookup?gtin=${encodeURIComponent(gtin.trim())}`, {
+    response = await network(`${input.baseUrl ?? apiBase()}/gtin-lookup?gtin=${encodeURIComponent(gtin.trim())}`, {
       method: 'GET',
       headers: { authorization: `Bearer ${token}` },
     })

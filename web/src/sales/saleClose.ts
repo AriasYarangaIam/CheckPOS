@@ -1,3 +1,4 @@
+import { apiBase } from '@/lib/apiBase'
 import { getPosDatabase, type CartRow, type PosDatabase } from '@/db/posDatabase'
 import { payableCartLines, saleLineTotalCents } from '@/cart/cartStore'
 import type { TenderMethod } from '@/sales/tenderMethods'
@@ -155,7 +156,7 @@ export async function submitSaleClose(input: SubmitSaleCloseInput): Promise<Sale
     let response: Response
 
     try {
-      response = await fetchImpl(`${input.baseUrl ?? ''}/sales`, {
+      response = await fetchImpl(`${input.baseUrl ?? apiBase()}/sales`, {
         method: 'POST',
         headers,
         body,

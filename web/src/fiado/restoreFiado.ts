@@ -1,3 +1,4 @@
+import { apiBase } from '@/lib/apiBase'
 import { getPosDatabase, type FiadoAccountRow, type FiadoMovementRow, type PosDatabase } from '@/db/posDatabase'
 
 /**
@@ -119,7 +120,7 @@ export async function restoreFiadoAccounts(
 
   let response: Response
   try {
-    response = await fetchImpl(`${input.baseUrl ?? ''}/fiado-accounts`, {
+    response = await fetchImpl(`${input.baseUrl ?? apiBase()}/fiado-accounts`, {
       method: 'GET',
       headers: { authorization: `Bearer ${token}` },
     })
